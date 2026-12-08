@@ -2,7 +2,7 @@ package ru.teamnightmare.db;
 
 import java.time.OffsetDateTime;
 
-/** Строка таблицы orders. Сумма хранится в копейках, время — с часовым поясом. */
+/** Строка orders. Сумма — в копейках; даты из SQLite преобразуются из текста UTC. */
 public record Order(
         long orderId,
         String orderNumber,

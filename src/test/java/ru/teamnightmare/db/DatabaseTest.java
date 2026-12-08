@@ -1,60 +1,44 @@
 package ru.teamnightmare.db;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
-import java.util.HashMap;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.*;
 
 class DatabaseTest {
-    private static Map<String, String> environment() {
-        return new HashMap<>(Map.of(
-                "JDBC_URL", "jdbc:postgresql://localhost:5432/test_db",
-                "DB_USER", "test_user",
-                "DB_PASSWORD", "test_password"));
+    @TempDir
+    Path directory;
+
+    @Test
+    void usesDefaultPathWithoutOpeningFile() {
+        Database database = Database.fromEnvironment(Map.of());
+        assertEquals(Path.of("data/nightmare.db").toAbsolutePath().normalize(), database.path());
     }
 
     @Test
-    void acceptsConfigurationWithoutOpeningConnection() {
-        assertDoesNotThrow(() -> Database.fromEnvironment(environment()));
+    void acceptsCustomPathWithoutCreatingFile() {
+        Path path = directory.resolve("Каталог с пробелами/заказы.db");
+        Database database = Database.fromEnvironment(Map.of("DB_PATH", path.toString()));
+        assertEquals(path.toAbsolutePath(), database.path());
+        assertFalse(Files.exists(path));
     }
 
     @Test
-    void requiresEverySetting() {
-        for (String key : environment().keySet()) {
-            var settings = environment();
-            settings.remove(key);
-            assertThrows(IllegalArgumentException.class, () -> Database.fromEnvironment(settings));
-            settings.put(key, " ");
-            assertThrows(IllegalArgumentException.class, () -> Database.fromEnvironment(settings));
+    void rejectsEmptyPathAndJdbcParameters() {
+        for (String path : new String[]{"", " ", "test.db?foreign_keys=off", "test.db#fragment"}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> Database.fromEnvironment(Map.of("DB_PATH", path)));
         }
     }
 
     @Test
-    void rejectsForeignUrlsAndUrlOverrides() {
-        for (String url : new String[]{"jdbc:mysql://localhost/test", "jdbc:postgresql://localhost/test?sslmode=disable",
-                "jdbc:postgresql://localhost/test#fragment"}) {
-            var settings = environment();
-            settings.put("JDBC_URL", url);
-            assertThrows(IllegalArgumentException.class, () -> Database.fromEnvironment(settings));
-        }
-    }
-
-    @Test
-    void acceptsOnlyExplicitSslModes() {
-        var settings = environment();
-        settings.put("DB_SSLMODE", "disable");
-        assertDoesNotThrow(() -> Database.fromEnvironment(settings));
-        settings.put("DB_SSLMODE", "prefer");
-        assertThrows(IllegalArgumentException.class, () -> Database.fromEnvironment(settings));
-    }
-
-    @Test
-    void validatesInputBeforeOpeningConnection() {
-        Database database = Database.fromEnvironment(environment());
-        for (String number : new String[]{null, "", " ", "A B", "A\tB", "A\nB", "A B", "x".repeat(65)}) {
+    void validatesInputBeforeOpeningFile() {
+        Database database = Database.at(directory.resolve("not-created.db"));
+        for (String number : new String[]{null, "", " ", "A B", "A\tB", "A\nB", "A B", "A\0B", "x".repeat(65)}) {
             assertThrows(IllegalArgumentException.class, () -> database.createOrder(number, 0, null));
         }
         assertThrows(IllegalArgumentException.class, () -> database.createOrder("A-1", -1, null));
@@ -63,5 +47,6 @@ class DatabaseTest {
         assertThrows(IllegalArgumentException.class, () -> database.listOrders(0, 0));
         assertThrows(IllegalArgumentException.class, () -> database.listOrders(1001, 0));
         assertThrows(IllegalArgumentException.class, () -> database.listOrders(10, -1));
+        assertFalse(Files.exists(database.path()));
     }
 }

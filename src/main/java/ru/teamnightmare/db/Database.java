@@ -1,5 +1,11 @@
 package ru.teamnightmare.db;
 
+import org.sqlite.SQLiteConfig;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -11,7 +17,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Properties;
 import java.util.Set;
 
 /** Простой JDBC-коннектор. Каждый метод открывает и закрывает собственное соединение. */
@@ -20,49 +25,94 @@ public final class Database {
             "order_id, order_number, status_code, amount_kopecks, batch_id, created_at, updated_at";
     private static final Set<String> STATUSES = Set.of("NEW", "PAID", "SHIPPED", "DONE", "CANCELLED");
 
-    private final String url;
-    private final Properties properties;
+    private final Path path;
 
-    private Database(String url, String user, String password, String sslMode) {
-        this.url = url;
-        this.properties = new Properties();
-        properties.setProperty("user", user);
-        properties.setProperty("password", password);
-        properties.setProperty("sslmode", sslMode);
-        properties.setProperty("connectTimeout", "10");
-        properties.setProperty("socketTimeout", "30");
-        properties.setProperty("ApplicationName", "java-jdbc-example");
+    private Database(Path path) {
+        this.path = path.toAbsolutePath().normalize();
+        if (this.path.toString().contains("?") || this.path.toString().contains("#")) {
+            throw new IllegalArgumentException("Путь к базе не должен содержать ? или #");
+        }
+    }
+
+    /** Создаёт коннектор для файловой SQLite-базы, пока не открывая её. */
+    public static Database at(Path path) {
+        return new Database(java.util.Objects.requireNonNull(path, "Путь к базе обязателен"));
     }
 
     public static Database fromEnvironment() {
         return fromEnvironment(System.getenv());
     }
 
-    // Отдельный метод позволяет проверять настройки без настоящего сервера.
     static Database fromEnvironment(Map<String, String> environment) {
-        String url = required(environment, "JDBC_URL");
-        // Параметры URL имеют приоритет над Properties. Запрещаем их, чтобы настройки
-        // TLS, пароль и таймауты нельзя было случайно переопределить в строке адреса.
-        if (!url.startsWith("jdbc:postgresql://") || url.contains("?") || url.contains("#")) {
-            throw new IllegalArgumentException(
-                    "JDBC_URL должен иметь вид jdbc:postgresql://хост:5432/база без параметров и фрагмента");
+        String value = environment.getOrDefault("DB_PATH", "data/nightmare.db");
+        if (value.isBlank()) {
+            throw new IllegalArgumentException("DB_PATH не должен быть пустым");
         }
-        String sslMode = environment.getOrDefault("DB_SSLMODE", "verify-full");
-        if (!Set.of("verify-full", "disable").contains(sslMode)) {
-            throw new IllegalArgumentException("DB_SSLMODE: допустимы verify-full или disable");
-        }
-        return new Database(url, required(environment, "DB_USER"),
-                required(environment, "DB_PASSWORD"), sslMode);
+        return at(Path.of(value));
+    }
+
+    public Path path() {
+        return path;
     }
 
     /** Вызывающий код обязан закрыть полученное соединение через try-with-resources. */
     public Connection openConnection() throws SQLException {
-        return DriverManager.getConnection(url, properties);
+        try {
+            Files.createDirectories(path.getParent());
+        } catch (IOException exception) {
+            throw new SQLException("Не удалось создать каталог базы данных", exception);
+        }
+        SQLiteConfig config = new SQLiteConfig();
+        config.enforceForeignKeys(true);
+        config.setBusyTimeout(5000);
+        return DriverManager.getConnection("jdbc:sqlite:" + path, config.toProperties());
+    }
+
+    /** Создаёт схему и справочники один раз. Повторный вызов сохраняет данные. */
+    public void initialize() throws SQLException {
+        try (Connection connection = openConnection();
+             var statement = connection.createStatement()) {
+            // Блокировка писателя до чтения версии защищает от одновременной инициализации.
+            statement.execute("BEGIN IMMEDIATE");
+            try {
+                int version;
+                try (var result = statement.executeQuery("PRAGMA user_version")) {
+                    if (!result.next()) {
+                        throw new SQLException("Не удалось прочитать версию схемы SQLite");
+                    }
+                    version = result.getInt(1);
+                }
+                if (version == 0) {
+                    String schema;
+                    try (var input = Database.class.getResourceAsStream("/db/001_schema.sql")) {
+                        if (input == null) {
+                            throw new SQLException("Не найден ресурс схемы. Выполните mvn compile");
+                        }
+                        schema = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+                    } catch (IOException exception) {
+                        throw new SQLException("Не удалось прочитать схему SQLite", exception);
+                    }
+                    // Xerial executeUpdate выполняет весь SQL-скрипт, включая тело триггера.
+                    statement.executeUpdate(schema);
+                    statement.execute("PRAGMA user_version = 1");
+                } else if (version != 1) {
+                    throw new SQLException("Неподдерживаемая версия схемы SQLite: " + version);
+                }
+                statement.execute("COMMIT");
+            } catch (SQLException | RuntimeException exception) {
+                try {
+                    statement.execute("ROLLBACK");
+                } catch (SQLException rollbackError) {
+                    exception.addSuppressed(rollbackError);
+                }
+                throw exception;
+            }
+        }
     }
 
     /** Создаёт заказ со статусом NEW; batchId может быть null. Возвращает строку из БД. */
     public Order createOrder(String orderNumber, long amountKopecks, Long batchId) throws SQLException {
-        if (orderNumber == null || orderNumber.isBlank()
+        if (orderNumber == null || orderNumber.isBlank() || orderNumber.indexOf('\0') >= 0
                 || orderNumber.codePointCount(0, orderNumber.length()) > 64
                 || orderNumber.codePoints().anyMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))) {
             throw new IllegalArgumentException("Номер заказа: от 1 до 64 символов без пробельных символов");
@@ -145,18 +195,11 @@ public final class Database {
     }
 
     private static Order readOrder(ResultSet result) throws SQLException {
+        long batchId = result.getLong("batch_id");
+        Long nullableBatchId = result.wasNull() ? null : batchId;
         return new Order(result.getLong("order_id"), result.getString("order_number"),
-                result.getString("status_code"), result.getLong("amount_kopecks"),
-                result.getObject("batch_id", Long.class),
-                result.getObject("created_at", OffsetDateTime.class),
-                result.getObject("updated_at", OffsetDateTime.class));
-    }
-
-    private static String required(Map<String, String> environment, String key) {
-        String value = environment.get(key);
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException("Не задана переменная окружения " + key);
-        }
-        return value;
+                result.getString("status_code"), result.getLong("amount_kopecks"), nullableBatchId,
+                OffsetDateTime.parse(result.getString("created_at")),
+                OffsetDateTime.parse(result.getString("updated_at")));
     }
 }
