@@ -7,7 +7,7 @@ import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-class SouldSaveBuilderDatabaseTeest {
+class ShouldSaveBuilderDatabaseTest {
 
     @TempDir
     Path tempDir;
